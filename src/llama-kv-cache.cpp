@@ -3358,6 +3358,13 @@ uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
 }
 
+uint32_t llama_kv_cache_context::get_n_kv_rows(const llama_ubatch & ubatch) const {
+    // Recalculate for small groups - Take the max to reduce padding
+    const bool is_part = !ubatches.empty() && ubatch.n_tokens < ubatches[i_cur].n_tokens;
+
+    return is_part ? kv->get_n_kv_rows(ubatch) : n_kv_rows;
+}
+
 ggml_type llama_kv_cache_context::type_k() const {
     return kv->type_k();
 }

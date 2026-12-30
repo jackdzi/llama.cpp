@@ -446,6 +446,10 @@ public:
 
     llm_attn_mask self_attn_mask;
 
+    // mixed ubatch: the mask of the first n_lead tokens, self_attn_mask is then for the rest
+    llm_attn_mask self_attn_mask_lead;
+    uint32_t      n_lead = 0;
+
     // note: assumes v_rot^2 == I
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;

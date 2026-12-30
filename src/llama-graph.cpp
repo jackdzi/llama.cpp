@@ -24,6 +24,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -101,6 +102,49 @@ static bool can_reuse_attn_mask(
     return res;
 }
 
+// a mixed ubatch (one token per reply, then prompts) has no per-sequence slices, so each token attends over the cells of all sequences
+// returns the number of leading replies, they get their own attention call. 0 = do not split. any split point gives the same result
+static uint32_t get_n_lead(const llama_cparams & cparams, const llama_ubatch & ubatch) {
+    if (!cparams.attn_split || !cparams.fused_kv_rows || cparams.training || ubatch.equal_seqs() || ubatch.is_pos_2d() ||
+        llama_kv_cache::get_n_kv_slices(ubatch) != 1) {
+        return 0;
+    }
+
+    uint32_t n = 0;
+    // NOTE: During generation, we generate one token per reply first, before adding pending prompts. Could be optimized to have more
+    // passes (like when drafting) per each different request, but that ends up being ragged batching
+    while (n + 1 < ubatch.n_tokens && ubatch.seq_id[n][0] != ubatch.seq_id[n + 1][0]) {
+        n++;
+    }
+
+    return n;
+}
+
+// the tokens [i0, i0 + n) of a ubatch, only with the fields that the attention mask needs
+static llama_ubatch ubatch_range(const llama_ubatch & ubatch, uint32_t i0, uint32_t n) {
+    llama_ubatch res = {};
+
+    res.n_tokens     = n;
+    res.n_seq_tokens = 1;
+    res.n_seqs       = n;
+    res.n_pos        = ubatch.n_pos;
+    res.pos          = ubatch.pos      + i0;
+    res.n_seq_id     = ubatch.n_seq_id + i0;
+    res.seq_id       = ubatch.seq_id   + i0;
+
+    std::set<llama_seq_id> unq;
+    for (uint32_t i = 0; i < n; ++i) {
+        unq.insert(res.seq_id[i], res.seq_id[i] + res.n_seq_id[i]);
+    }
+
+    res.data = std::make_shared<llama_ubatch::data_t>();
+    res.data->seq_id_unq.assign(unq.begin(), unq.end());
+    res.seq_id_unq = res.data->seq_id_unq.data();
+    res.n_seqs_unq = unq.size();
+
+    return res;
+}
+
 // KQ mask over the cell lists of kv_rows, or over the whole cache if kv_rows is not used
 static llm_attn_mask build_attn_inp_attn_mask(
         ggml_context * ctx,
@@ -111,7 +155,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
 
     attn_mask.n_kv = mctx->get_n_kv();
 
-    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows() : 0;
+    const uint32_t n_kv_rows = cparams.fused_kv_rows && cparams.kv_unified ? mctx->get_n_kv_rows(ubatch) : 0;
 
     if (n_kv_rows == 0) {
         attn_mask.rows = nullptr;
@@ -764,7 +808,13 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
 
     // the mask is left unallocated when the graph only stores K/V without attending
     // (e.g. DFlash's KV-injection pass)
-    if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
+    if (n_lead > 0) {
+        const llama_ubatch lead = ubatch_range(*ubatch, 0, n_lead);
+        const llama_ubatch rest = ubatch_range(*ubatch, n_lead, ubatch->n_tokens - n_lead);
+
+        mctx->set_input_attn_mask(self_attn_mask_lead, &lead, cparams.causal_attn);
+        mctx->set_input_attn_mask(self_attn_mask,      &rest, cparams.causal_attn);
+    } else if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
     }
 }
@@ -779,6 +829,7 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
+    res &= n_lead == 0 && get_n_lead(params.cparams, params.ubatch) == 0;
     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
 
     return res;
@@ -3729,7 +3780,14 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
+        const uint32_t n_lead = get_n_lead(cparams, ubatch);
+        if (n_lead > 0) {
+            inp->n_lead = n_lead;
+            inp->self_attn_mask_lead = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch_range(ubatch, 0, n_lead), cparams);
+            inp->self_attn_mask      = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch_range(ubatch, n_lead, ubatch.n_tokens - n_lead), cparams);
+        } else {
+            inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
+        }
     }
 
     inp->self_k_rot = mctx_cur->get_k_rot();
@@ -3861,8 +3919,25 @@ ggml_tensor * llm_graph_context::build_attn(
 
     auto * kq_mask = mask ? mask : inp->self_attn_mask.raw;
 
+    ggml_tensor * cur_lead = nullptr;
+    if (inp->n_lead > 0) {
+        // Put the replies back in front if split
+        GGML_ASSERT(!mask && !top_k && !kq_b);
+
+        const int64_t n_lead = inp->n_lead;
+
+        ggml_tensor * q_lead = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], n_lead, q->nb[1], q->nb[2], 0);
+        cur_lead = build_attn_mha(q_lead, k, v, inp->self_attn_mask_lead.raw, inp->self_attn_mask_lead.rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+
+        q = ggml_view_3d(ctx0, q, q->ne[0], q->ne[1], q->ne[2] - n_lead, q->nb[1], q->nb[2], n_lead*q->nb[2]);
+    }
+
     ggml_tensor * cur = build_attn_mha(q, k, v, kq_mask, kv_rows, kq_b, nullptr, sinks, v_mla, 0, kq_scale, il,
             mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+    if (cur_lead) {
+        cur = ggml_concat(ctx0, cur_lead, cur, 1);
+    }
     cb(cur, "kqv_out", il);
 
     if (inp->self_v_rot[il]) {

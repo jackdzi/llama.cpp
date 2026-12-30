@@ -460,6 +460,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const; // also for a part of the current ubatch
 
     ggml_type type_k() const;
     ggml_type type_v() const;

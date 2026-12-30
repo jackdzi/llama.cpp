@@ -445,6 +445,12 @@ llama_context::llama_context(
         }
     }
 
+    {
+        const char * env = getenv("LLAMA_ATTN_SPLIT");
+        cparams.attn_split = env && atoi(env) != 0 && (model.arch == LLM_ARCH_QWEN3 || model.arch == LLM_ARCH_LLAMA) &&
+            cparams.kv_unified && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
+    }
+
     // initialized later
     cparams.pipeline_parallel = false;
     cparams.training = false;
